@@ -10,8 +10,8 @@
 
 #define TIME_V_HEAT
 
-/* CUP HAS A VOLUME OF 100 ML, assuming perfect frustum, top radius at 3.683 cm, bottom radius at 2.286 cm and height of 9.906 cm
-leads to height of 4.6377122406 cm from base, 2.94004 radius, 27.1554091682 surface area (assuming no meniscus)*/
+/* CUP HAS A VOLUME OF 100 mL, assuming perfect frustum, top radius at 3.683 cm, bottom radius at 2.286 cm and height of 9.906 cm
+leads to height of 4.6377122406 cm from base, 2.94004 cm radius, 27.1554091682 cm^2 surface area (assuming no meniscus)*/
 void fourierLaw()
 {
         
