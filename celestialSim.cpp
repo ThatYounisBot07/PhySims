@@ -71,11 +71,13 @@ const char* fragmentShaderSource = R"(
 
             for(int i = 0; i < numLights; i++)
             {
+                float dist = length(lightPosition[i].xyz - position.xyz);
+                float intensity = lightPosition[i].w / (dist * dist + 0.01f);
                 vec3 lightDirection = normalize(lightPosition[i].xyz - position.xyz);
-                diffuseColor += color * max(dot(lightDirection, normal), 0.0f);
+                diffuseColor += intensity * color * max(dot(lightDirection, normal), 0.0f);
 
                 vec3 halfwayVec = normalize(lightDirection + viewVec);
-                specularColor = lightColor[i].xyz * pow(max(dot(normal, halfwayVec), 0.0), 32);
+                specularColor = intensity * pow(max(dot(normal, halfwayVec), 0.0), 32) * lightColor[i].xyz;
             }
 
             fragColor = vec4((color.xyz * 0.1f) + diffuseColor.xyz + specularColor, 1.0f);
@@ -97,11 +99,15 @@ class mesh
     public:
     std::vector<float> vertices{};
     std::vector<unsigned int> indices{};
+    unsigned int VAO;
     unsigned int VBO;
     unsigned int EBO;
 
-    mesh(std::vector<float> &vertices_, std::vector<unsigned int> &indices_,) : vertices(vertices_), indices(indices_)
+    mesh(std::vector<float> &vertices_, std::vector<unsigned int> &indices_) : vertices(vertices_), indices(indices_)
     {
+        glGenVertexArrays(1, &VAO);
+        glBindVertexArray(VAO);
+
         glGenBuffers(1, &VBO);
         glBindBuffer(GL_ARRAY_BUFFER, VBO);
         glBufferData(GL_ARRAY_BUFFER, vertices.size() * sizeof(float), vertices.data(), GL_STATIC_DRAW);
@@ -115,6 +121,8 @@ class mesh
 
         glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)(3 * sizeof(float)));
         glEnableVertexAttribArray(1);     
+
+        glBindVertexArray(VAO);
     }
 };
 
@@ -133,13 +141,10 @@ class object
     }
 
     public:
-    std::vector<float> vertices{};
-    std::vector<unsigned int> indices{};
-    unsigned int VBO;
-    unsigned int EBO;
+    mesh* meshPtr;
 
     glm::vec3 scale{1.0f, 1.0f, 1.0f};
-    glm::vec3 position{0, 0, 0};
+    glm::vec4 position{0, 0, 0, 0};
     glm::vec3 velocity{0, 0, 0};
 
     glm::vec3 color{0.5f, 0.5f, 0.5f};
@@ -152,25 +157,11 @@ class object
         0, 0, 0, 1
     };
 
-    object(std::vector<float> &vertices_, std::vector<unsigned int> &indices_,
-           glm::vec3 scale_, glm::vec3 position_, glm::vec3 velocity_, glm::vec3 color_, bool lightSource_): 
-           vertices(vertices_), indices(indices_), scale(scale_), position(position_), velocity(velocity_), color(color_), lightSource(lightSource_)
+    object(mesh* meshPtr_,
+           glm::vec3 scale_, glm::vec4 position_, glm::vec3 velocity_, glm::vec3 color_, bool lightSource_): 
+           meshPtr(meshPtr_), scale(scale_), position(position_), velocity(velocity_), color(color_), lightSource(lightSource_)
     {
         genMatrix();
-
-        glGenBuffers(1, &VBO);
-        glBindBuffer(GL_ARRAY_BUFFER, VBO);
-        glBufferData(GL_ARRAY_BUFFER, vertices.size() * sizeof(float), vertices.data(), GL_STATIC_DRAW);
-
-        glGenBuffers(1, &EBO);
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, EBO);
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.size() * sizeof(unsigned int), indices.data(), GL_STATIC_DRAW);
-
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)0);
-        glEnableVertexAttribArray(0);
-
-        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)(3 * sizeof(float)));
-        glEnableVertexAttribArray(1);
     }
 };
 
@@ -321,8 +312,7 @@ class renderer
         -0.5f, -0.5f, -0.5f,   0.0f, -1.0f,  0.0f, // 21: far bottom left
         0.5f, -0.5f, -0.5f,   0.0f, -1.0f,  0.0f, // 22: far bottom right
         0.5f, -0.5f,  0.5f,   0.0f, -1.0f,  0.0f  // 23: near bottom right
-    };
-    
+    };    
     std::vector<unsigned int> indices = {
         0,  1,  2,   0,  2,  3, // Back (-Z)
         4,  5,  6,   4,  6,  7, // Front (+Z)
@@ -331,11 +321,11 @@ class renderer
         16, 17, 18,  16, 18, 19, // Top (+Y)
         20, 21, 22,  20, 22, 23  // Bottom (-Y)
     };
-    unsigned int VBO;
-    unsigned int VAO;
-    unsigned int EBO;
-    unsigned int UBO;
+    std::vector<float> sphereVertices;
+    std::vector<unsigned int> sphereIndices;
+    const int sphereFidelity{40};
 
+    unsigned int lightUBO;
     unsigned int vertexShader;
     unsigned int fragmentShader;
     unsigned int shaderProgram;
@@ -343,7 +333,8 @@ class renderer
     unsigned int numLights;
     lights lightsData{};
     std::vector<object> objects{};
-
+    std::optional<mesh> cubeMesh;
+    std::optional<mesh> sphereMesh;
     unsigned int compileShader(unsigned int shaderType, const char* source)
     {
         constexpr int infoLogSize = 1024;
@@ -390,16 +381,80 @@ class renderer
 
         return 0;
     }
+    
+    std::vector<float> genSphereVBO()
+    {
+        std::vector<float> vertices;
+        float azimuth = 0.0f;
+        float altitude = 0.0f;
+
+        while(altitude <= PI - 1e-6)
+        {
+            while(azimuth <= 2 * PI - 1e-6)
+            {
+                float r = sin(altitude);
+                glm::vec3 point = {r*cos(azimuth), cos(altitude), r*sin(azimuth)};
+                //std::cerr << std::fixed << point.x << ", " << point.y << ", " << point.z << "\n";
+                azimuth+=PI / (sphereFidelity / 2.0f);
+
+                if(altitude <= 1e-6f || altitude >= PI - 1e-6f)
+                    break;
+
+                glm::vec3 normal = glm::normalize(point);
+
+                vertices.push_back(point.x);
+                vertices.push_back(point.y);
+                vertices.push_back(point.z);
+
+                vertices.push_back(normal.x);
+                vertices.push_back(normal.y);
+                vertices.push_back(normal.z);
+            }
+
+            azimuth = 0.0f;
+            altitude+=PI / (sphereFidelity / 2.0f);
+        }
+
+        return vertices;
+    }
+
+    std::vector<unsigned int> genSphereEBO(std::vector<float> &vertices)
+    {
+        size_t k = sphereFidelity;
+        std::vector<unsigned int> indices;
+        for(uint64_t i = 0; i < vertices.size() / 6 - 1; i++)
+        {
+            
+            if(i >= k)
+            {
+                indices.push_back(i);
+                indices.push_back(i + 1);
+                indices.push_back(i - k);
+                indices.push_back(i + 1);
+                indices.push_back(i - k);
+                indices.push_back(i - k + 1);
+            }
+            if(i < k)
+            {
+                indices.push_back(i);
+                indices.push_back(i + 1);
+                indices.push_back(0);
+            }
+            if(i >= (vertices.size()) / 6 - k)
+            {
+                indices.push_back(i);
+                indices.push_back(i + 1);
+                indices.push_back((vertices.size()) / 6 - 1);
+            }
+        }
+        indices.push_back(vertices.size() / 6 - 1);
+        indices.push_back(vertices.size() / 6 - k - 1);
+        indices.push_back(vertices.size() / 6 - k); 
+        return indices;
+    }
 
     void renderInit()
-    {   
-        glGenVertexArrays(1, &VAO);
-        glBindVertexArray(VAO);
-
-        glGenBuffers(1, &VBO);
-        glBindBuffer(GL_ARRAY_BUFFER, VBO);
-        glBufferData(GL_ARRAY_BUFFER, vertices.size() * sizeof(float), vertices.data(), GL_STATIC_DRAW);
-
+    {
         vertexShader = compileShader(GL_VERTEX_SHADER, vertexShaderSource);
         fragmentShader = compileShader(GL_FRAGMENT_SHADER, fragmentShaderSource);
         shaderProgram = linkShader(vertexShader, fragmentShader);
@@ -407,18 +462,11 @@ class renderer
         glDeleteShader(vertexShader);
         glDeleteShader(fragmentShader);
 
-        glGenBuffers(1, &EBO);
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, EBO);
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.size() * sizeof(float), indices.data(), GL_STATIC_DRAW);
-
-        glGenBuffers(1, &UBO);
-        glBindBuffer(GL_UNIFORM_BUFFER, UBO);
+        glGenBuffers(1, &lightUBO);
+        glBindBuffer(GL_UNIFORM_BUFFER, lightUBO);
         glBufferData(GL_UNIFORM_BUFFER, sizeof(lights), nullptr, GL_DYNAMIC_DRAW);
-        glBindBufferBase(GL_UNIFORM_BUFFER, 0, UBO);
+        glBindBufferBase(GL_UNIFORM_BUFFER, 0, lightUBO);
         glBindBuffer(GL_UNIFORM_BUFFER, 0);
-
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(unsigned int), (void*)0);
-        glEnableVertexAttribArray(0);
     }
     
     void cameraInit(glm::vec3 position, glm::vec3 rotation)
@@ -428,22 +476,42 @@ class renderer
 
     void worldInit()
     {
-        objects.push_back(object{vertices, indices, glm::vec3{1, 1, 1}, glm::vec3{0, 1, 0}, glm::vec3{0, 0, 0}, glm::vec3{BLUE}, 0});
-        objects.push_back(object{vertices, indices, glm::vec3{0.1f, 0.1f, 0.1f}, glm::vec3{2, 1.5, -1}, glm::vec3{0, 0, 0}, glm::vec3{WHITE}, 1});
+        std::vector<float> sphereVert = genSphereVBO();
+        std::vector<unsigned int> sphereIndices = genSphereEBO(sphereVert);
+        sphereMesh.emplace(sphereVert, sphereIndices);
+
+        cubeMesh.emplace(vertices, indices);
+        objects.push_back(object{&*cubeMesh, glm::vec3{10, 10, 10}, glm::vec4{-10, 0, 0, 1.0f}, glm::vec3{0, 0, 0}, glm::vec3{BLUE}, 0});
+        objects.push_back(object{&*sphereMesh, glm::vec3{2, 2, 2}, glm::vec4{0, 0, 0, 1.0f}, glm::vec3{0, 0, 0}, glm::vec3{RED}, 0});
+
+        for(int i = 0; i < 10; i++)
+        {
+            float x = float((std::rand() % 2000) - 1000) / 300.0f;
+            float y = float((std::rand() % 2000) - 1000) / 100.0f;
+            float z = float((std::rand() % 2000) - 1000) / 100.0f;
+            float intensity = float((std::rand() % 2000)) / 100.0f;
+
+            float r = float((std::rand() % 2000)) / 2000.0f;
+            float g = float((std::rand() % 2000)) / 2000.0f;
+            float b = float((std::rand() % 2000)) / 2000.0f;
+            objects.push_back(object{&*cubeMesh, glm::vec3{0.1f, 0.1f, 0.1f}, glm::vec4{x, y, z, intensity}, glm::vec3{0, 0, 0}, glm::vec3{r, g, b}, 1});
+        }
+
+        //objects.push_back(object{&*cubeMesh, glm::vec3{0.1f, 0.1f, 0.1f}, glm::vec4{1, 1, 1, 10000}, glm::vec3{0, 0, 0}, glm::vec3{-1.0f, -1.0f, -1.0f}, 1});
 
         numLights = 0;
         for(uint64_t i = 0; i < objects.size(); i++)
         {
             if(objects[i].lightSource)
             {
-                lightsData.position[numLights] = (glm::vec4{objects[i].position.x, objects[i].position.y, objects[i].position.z, 1});
+                lightsData.position[numLights] = (objects[i].position);
                 lightsData.color[numLights] = (glm::vec4{objects[i].color.x, objects[i].color.y, objects[i].color.z, 1});
                 lightsData.directionality[numLights] = (glm::vec4{0, 0, 0, 0});
                 numLights++;
             }
         }
 
-        glBindBuffer(GL_UNIFORM_BUFFER, UBO);
+        glBindBuffer(GL_UNIFORM_BUFFER, lightUBO);
         glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(lightsData), &lightsData);
         glBindBuffer(GL_UNIFORM_BUFFER, 0);
     }
@@ -501,18 +569,6 @@ class renderer
         worldInit();
     }
 
-    void testRender()
-    {
-        eye->tickCamera();
-        glUseProgram(shaderProgram);
-        passUniformMat4(shaderProgram, "passMat", eye->passMatrix);
-        passUniformVec3(shaderProgram, "color", glm::vec3{RED});
-        
-        glBindVertexArray(VAO);
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, EBO);
-        glDrawElements(GL_TRIANGLES, indices.size(), GL_UNSIGNED_INT, 0);
-    }
-
     void renderObjects()
     {
         eye->tickCamera();
@@ -521,18 +577,16 @@ class renderer
         passUniformMat4(shaderProgram, "passMat", eye->passMatrix);
         passUniformInt(shaderProgram, "numLights", numLights);
         passUniformVec3(shaderProgram, "eyePos", eye->cameraPosition);
-        glBindVertexArray(VAO);
 
         for(uint64_t i = 0; i < objects.size(); i++)
         {
+            glBindVertexArray(objects[i].meshPtr->VAO);
             passUniformVec3(shaderProgram, "color", objects[i].color);
             passUniformMat4(shaderProgram, "modelMat", objects[i].modelMatrix);
             passUniformInt(shaderProgram, "lightSource", objects[i].lightSource);
             
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, objects[i].EBO);
-            glDrawElements(GL_TRIANGLES, indices.size(), GL_UNSIGNED_INT, 0);
-
-            //FIX normals not working correctly (all undefined)
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, objects[i].meshPtr->EBO);
+            glDrawElements(GL_TRIANGLES, objects[i].meshPtr->indices.size(), GL_UNSIGNED_INT, 0);
         }
     }
 };
